@@ -22,10 +22,10 @@ def _create_test_db(tmp_path: Path, files, symbols, edges):
             )
         for sym in symbols:
             s.execute(
-                "INSERT INTO symbols (symbol, clean_symbol, filepath, kind, parent_symbol) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO symbols (symbol, name, filepath, kind, parent_symbol) VALUES (?, ?, ?, ?, ?)",
                 [
                     sym["symbol"],
-                    sym.get("clean_symbol", sym["symbol"]),
+                    sym.get("name", sym.get("clean_symbol", sym["symbol"])),
                     sym["filepath"],
                     sym.get("kind", "Function"),
                     sym.get("parent_symbol"),
@@ -516,4 +516,327 @@ def test_implements_does_not_fuse_interface_and_impl_into_tarjan_cycle(tmp_path)
     impl_cid = res.symbol_to_leaf["MyImpl"]
     impl_node = res.index_by_id[impl_cid]
     assert impl_node.is_cycle is False
+
+
+def test_auto_view_root_vs_zoomed(tmp_path):
+    """'auto' resolves to 'summary' at root and 'both' when zoomed into a composite cluster."""
+    files = [{"filepath": "lib/a.dart"}, {"filepath": "lib/b.dart"}]
+    symbols = [
+        {"symbol": "a1", "filepath": "lib/a.dart"},
+        {"symbol": "a2", "filepath": "lib/a.dart"},
+        {"symbol": "b1", "filepath": "lib/b.dart"},
+        {"symbol": "b2", "filepath": "lib/b.dart"},
+    ]
+    edges = [
+        {"source": "a1", "target": "a2"},
+        {"source": "a2", "target": "a1"},
+        {"source": "b1", "target": "b2"},
+        {"source": "b2", "target": "b1"},
+        {"source": "a1", "target": "b1"},
+    ]
+    repo = _create_test_db(tmp_path, files, symbols, edges)
+
+    root_out = handle_clusters(repo, tmp_path)
+    assert "### Macro Subsystems Overview" in root_out
+    assert "### Cluster Tree" not in root_out
+    assert "- **Shared Hubs**:" in root_out
+
+    res = build_cluster_hierarchy(repo, tmp_path)
+    first_comp = next(c for c in res.root.children if not c.is_singleton)
+    zoomed_out = handle_clusters(repo, tmp_path, cluster=first_comp.cluster_id)
+    assert "### Cluster Tree" in zoomed_out or "### Cluster Details:" in zoomed_out
+
+
+def test_natural_macro_cycle_ordering_and_bounded_format():
+    """Verifies natural cluster ID ordering (c2 before c10) and O(1) cycle formatting across renderers."""
+    from clustering.metrics import compute_quotient_cycles
+    from clustering.models import ClusterHierarchyResult, ClusterNode, DriftReport
+    from interface.tools.clusters import (
+        _format_macro_cycle,
+        _format_node_line,
+        _render_leaf_inspection,
+        _render_macro_cycles,
+        _render_summary_table,
+    )
+
+    nodes = [
+        ClusterNode(
+            cluster_id=f"c{i}",
+            name=f"Mod{i}",
+            level=1,
+            parent_id="root",
+            symbol_ids=(f"s{i}_1", f"s{i}_2"),
+            filepaths=(f"f{i}.py",),
+            ext_deps_by_cluster={f"c{i + 1 if i < 10 else 1}": [f"s{i + 1 if i < 10 else 1}_1"]},
+        )
+        for i in range(1, 11)
+    ]
+    q = compute_quotient_cycles(nodes)
+    assert q["cycle_count"] == 1
+    assert q["cycles"][0]["members"] == tuple(f"c{i}" for i in range(1, 11))
+    assert q["peers_by_cid"]["c1"] == tuple(f"c{i}" for i in range(2, 11))
+    assert q["peers_by_cid"]["c1"][0] == "c2"
+    assert q["peers_by_cid"]["c1"][-1] == "c10"
+
+    for n in nodes:
+        n.macro_cycle_peers = q["peers_by_cid"][n.cluster_id]
+        n.cyclic_ext_dep_count = q["cyclic_deps_by_cid"][n.cluster_id]
+        n.macro_cycle_id = q["cycle_id_by_cid"][n.cluster_id]
+        n.macro_cycle_size = q["cycle_size_by_cid"][n.cluster_id]
+
+    root = ClusterNode(
+        cluster_id="root",
+        name="root",
+        level=2,
+        parent_id=None,
+        children=nodes,
+        symbol_ids=tuple(s for n in nodes for s in n.symbol_ids),
+        filepaths=tuple(f"f{i}.py" for i in range(1, 11)),
+        internal_macro_cycles=q["cycle_count"],
+        macro_cycles=q["cycles"],
+    )
+
+    # All 4 renderers use bounded cycle #1 format when > 3 peers
+    assert "cycle #1 (10 clusters, 1 cyclic)" in _format_macro_cycle(nodes[0], "tree")
+    assert "cycle #1 (10 clusters, 1 cyclic)" in _format_node_line(nodes[0], "symbol")
+
+    singleton = ClusterNode(
+        cluster_id="c11",
+        name="Hub",
+        level=0,
+        parent_id="root",
+        symbol_ids=("hub_s",),
+        filepaths=("hub.py",),
+        is_singleton=True,
+        macro_cycle_peers=nodes[0].macro_cycle_peers,
+        cyclic_ext_dep_count=1,
+        macro_cycle_id=1,
+        macro_cycle_size=10,
+    )
+    assert "cycle #1 (10 clusters, 1 cyclic)" in _format_node_line(singleton, "symbol")
+
+    summary_txt = "\n".join(_render_summary_table(nodes, total_symbols=20, total_files=10, total_candidates=10))
+    assert "cycle #1 (10 clusters, 1 cyclic)" in summary_txt
+    assert "c2, c3, c4, c5, c6, c7, c8, c9, c10" not in summary_txt
+
+    dummy_res = ClusterHierarchyResult(
+        root=root,
+        index_by_id={"root": root, **{n.cluster_id: n for n in nodes}},
+        symbol_to_leaf={},
+        unreferenced_symbols=[],
+        drift=DriftReport([], [], []),
+        total_symbols=20,
+        total_files=10,
+        total_edges=10,
+    )
+    leaf_txt = "\n".join(_render_leaf_inspection(nodes[0], dummy_res, repository=object()))
+    assert "cycle #1 (10 clusters, 1 cyclic)" in leaf_txt
+
+    mc_txt = "\n".join(_render_macro_cycles(root))
+    assert "### Macro Cycles" in mc_txt
+    assert "**Cycle #1** (10 clusters: 10 composite, 0 singleton): c1, c2, c3, c4, c5 (+5 more)" in mc_txt
+
+
+def test_hubs_inspection_and_depth2_singleton_collapsing(tmp_path):
+    """Verifies cluster='hubs' route and collapsing of depth-2 1-symbol children in _render_tree."""
+    files = [
+        {"filepath": "lib/a.dart"},
+        {"filepath": "lib/b.dart"},
+        {"filepath": "lib/c.dart"},
+        {"filepath": "lib/hub.dart"},
+    ]
+    symbols = [
+        {"symbol": "a1", "filepath": "lib/a.dart"},
+        {"symbol": "a2", "filepath": "lib/a.dart"},
+        {"symbol": "a3", "filepath": "lib/a.dart"},
+        {"symbol": "b1", "filepath": "lib/b.dart"},
+        {"symbol": "b2", "filepath": "lib/b.dart"},
+        {"symbol": "b3", "filepath": "lib/b.dart"},
+        {"symbol": "c1", "filepath": "lib/c.dart"},
+        {"symbol": "c2", "filepath": "lib/c.dart"},
+        {"symbol": "c3", "filepath": "lib/c.dart"},
+        {"symbol": "SharedHub", "filepath": "lib/hub.dart"},
+    ]
+    edges = [
+        {"source": "a1", "target": "a2"},
+        {"source": "a2", "target": "a3"},
+        {"source": "a3", "target": "a1"},
+        {"source": "b1", "target": "b2"},
+        {"source": "b2", "target": "b3"},
+        {"source": "b3", "target": "b1"},
+        {"source": "c1", "target": "c2"},
+        {"source": "c2", "target": "c3"},
+        {"source": "c3", "target": "c1"},
+        {"source": "a1", "target": "SharedHub"},
+        {"source": "a2", "target": "SharedHub"},
+        {"source": "a3", "target": "SharedHub"},
+        {"source": "b1", "target": "SharedHub"},
+        {"source": "b2", "target": "SharedHub"},
+        {"source": "b3", "target": "SharedHub"},
+        {"source": "c1", "target": "SharedHub"},
+        {"source": "c2", "target": "SharedHub"},
+        {"source": "c3", "target": "SharedHub"},
+    ]
+    repo = _create_test_db(tmp_path, files, symbols, edges)
+
+    hubs_out = handle_clusters(repo, tmp_path, cluster="hubs")
+    assert "## Shared Hubs" in hubs_out
+    assert "SharedHub" in hubs_out
+
+    # Verify depth-2 singleton collapsing directly via _render_tree
+    from clustering.models import ClusterNode
+    from interface.tools.clusters import _render_tree
+
+    d2_singletons = [
+        ClusterNode(
+            cluster_id=f"c1.{i}",
+            name=f"leaf_{i}",
+            level=0,
+            parent_id="c1",
+            symbol_ids=(f"s_{i}",),
+            filepaths=("f.py",),
+            is_singleton=True,
+        )
+        for i in range(1, 5)
+    ]
+    d1_comp = ClusterNode(
+        cluster_id="c1",
+        name="Comp",
+        level=1,
+        parent_id="root",
+        children=d2_singletons,
+        symbol_ids=tuple(f"s_{i}" for i in range(1, 5)),
+        filepaths=("f.py",),
+    )
+    root = ClusterNode(
+        cluster_id="root",
+        name="root",
+        level=2,
+        parent_id=None,
+        children=[d1_comp],
+        symbol_ids=d1_comp.symbol_ids,
+        filepaths=("f.py",),
+    )
+    tree_txt = "\n".join(_render_tree(root, unit="symbol", max_depth=2, filter_residuals=True))
+    assert '[c1.singletons] 4 leaf symbols - pass cluster="c1" to inspect' in tree_txt
+    assert "leaf_1" not in tree_txt
+
+
+def test_mermaid_edge_capping():
+    """Verifies _render_mermaid caps edges at 60 and emits an omission note."""
+    from clustering.models import ClusterHierarchyResult, ClusterNode, DriftReport
+    from interface.tools.clusters import _render_mermaid
+
+    nodes = []
+    for i in range(1, 13):
+        deps = {f"c{j}": [f"s{j}_1"] for j in range(1, 13) if j != i}
+        nodes.append(
+            ClusterNode(
+                cluster_id=f"c{i}",
+                name=f"N{i}",
+                level=1,
+                parent_id="root",
+                symbol_ids=(f"s{i}_1", f"s{i}_2"),
+                filepaths=(f"f{i}.py",),
+                ext_deps_by_cluster=deps,
+            )
+        )
+    root = ClusterNode(cluster_id="root", name="root", level=2, parent_id=None, children=nodes)
+    res = ClusterHierarchyResult(
+        root=root,
+        index_by_id={n.cluster_id: n for n in nodes},
+        symbol_to_leaf={},
+        unreferenced_symbols=[],
+        drift=DriftReport([], [], []),
+        total_symbols=24,
+        total_files=12,
+        total_edges=132,
+    )
+    mermaid_txt = "\n".join(_render_mermaid(nodes, unit="symbol", result=res))
+    assert "capped to top 60 edges by weight (72 lower-weight edges omitted)" in mermaid_txt
+
+
+def test_depth_validation_parity(tmp_path, capsys):
+    """Verifies CLI, MCP, and handler enforce identical depth >= 1 validation."""
+    import asyncio
+    from types import SimpleNamespace
+    from commands.clusters import cmd_clusters
+    from interface.server import clusters as mcp_clusters
+    from interface.validators import validate_cluster_depth
+
+    ok, err = validate_cluster_depth(0)
+    assert ok is False and err == "Depth must be an integer >= 1."
+    ok_bad, err_bad = validate_cluster_depth("abc")
+    assert ok_bad is False and "Invalid depth value" in err_bad
+
+    repo = _create_test_db(tmp_path, [{"filepath": "lib/a.dart"}], [{"symbol": "a1", "filepath": "lib/a.dart"}], [])
+    assert handle_clusters(repo, tmp_path, depth=0) == "Error: Depth must be an integer >= 1."
+    mcp_res = mcp_clusters(project_root=str(tmp_path), depth=0)
+    if asyncio.iscoroutine(mcp_res):
+        mcp_res = asyncio.run(mcp_res)
+    assert mcp_res == "Error: Depth must be an integer >= 1."
+
+    args = SimpleNamespace(
+        project_root=str(tmp_path),
+        cluster=None,
+        depth=0,
+        unit="symbol",
+        view="auto",
+        scope=None,
+        language=None,
+        include_tests=False,
+        include_drift=True,
+    )
+    with pytest.raises(SystemExit) as exc:
+        cmd_clusters(args)
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Depth must be an integer >= 1." in captured.err
+
+
+def test_phase_b_protects_intra_class_method_from_ejection():
+    """Verifies Phase B skips ejecting a high-fan-in method whose parent class is in the same community."""
+    from clustering.aggregator import run_hierarchical_aggregation
+    from clustering.models import ClusterNode
+
+    # Class MyService + method helper() in one community, called by two external callers
+    symbols = ["MyService", "MyService::helper", "CallerA1", "CallerA2", "CallerB1", "CallerB2"]
+    sym_to_id = {s: i for i, s in enumerate(symbols)}
+    initial_nodes = [
+        ClusterNode(cluster_id=f"n{i}", name=s, level=0, parent_id=None, symbol_ids=(s,), filepaths=("a.py",), is_singleton=True)
+        for i, s in enumerate(symbols)
+    ]
+    undirected_aff = {
+        (0, 1): 5.0,
+        (2, 3): 5.0,
+        (4, 5): 5.0,
+        (2, 1): 1.0,
+        (3, 1): 1.0,
+        (4, 1): 1.0,
+        (5, 1): 1.0,
+    }
+    dampened_out_weights = {
+        (0, 1): 5.0,
+        (2, 1): 1.0,
+        (3, 1): 1.0,
+        (4, 1): 1.0,
+        (5, 1): 1.0,
+        (2, 3): 5.0,
+        (4, 5): 5.0,
+    }
+    parent_map = {"MyService::helper": "MyService"}
+
+    root = run_hierarchical_aggregation(
+        initial_nodes=initial_nodes,
+        sym_to_id=sym_to_id,
+        undirected_aff=undirected_aff,
+        dampened_out_weights=dampened_out_weights,
+        max_passes=4,
+        parent_map=parent_map,
+    )
+
+    # MyService and MyService::helper must remain together in the same subtree, not ejected into a root singleton
+    root_singletons = [c for c in root.children if c.is_singleton and "MyService::helper" in c.symbol_ids]
+    assert root_singletons == []
+
 

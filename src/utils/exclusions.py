@@ -19,6 +19,8 @@ DEFAULT_EXCLUDED_DIRS: Set[str] = {
     "dist",
     "build",
     "target",
+    ".gradle",
+    ".kotlin",
     ".dart_tool",
     "dart_analyzer",
     ".mypy_cache",

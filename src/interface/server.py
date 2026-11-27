@@ -34,6 +34,7 @@ from interface.tools.query import handle_query
 from interface.tools.set_fields import handle_set_fields
 from interface.tools.set_status import handle_set_status
 from interface.validators import (
+    validate_cluster_depth,
     validate_cluster_unit,
     validate_cluster_view,
     validate_direction,
@@ -578,7 +579,7 @@ async def clusters(
     cluster: Optional[str] = None,
     depth: int = 2,
     unit: str = "symbol",
-    view: str = "both",
+    view: str = "auto",
     scope: Optional[Union[str, List[str]]] = None,
     language: Optional[str] = None,
     include_tests: bool = False,
@@ -587,10 +588,10 @@ async def clusters(
 ) -> str:
     """
     Performs parameter-free hierarchical graph clustering, containment scoring, and architectural drift diagnostics.
-    cluster: Cluster ID (e.g. 'c1', 'c2.1'), target symbol/file, 'residuals', 'unreferenced', or None for root overview.
+    cluster: Cluster ID (e.g. 'c1', 'c2.1'), target symbol/file, 'hubs', 'residuals', 'unreferenced', or None for root overview.
     depth: Hierarchy expansion depth below focal cluster (default: 2).
     unit: 'symbol' (default) or 'file'.
-    view: 'both' (default), 'summary', 'tree', or 'mermaid'.
+    view: 'auto' (default: resolves to 'summary' at root, 'both' when zoomed), 'summary', 'tree', 'mermaid', or 'both'.
     """
     ok_v, view_or_err = validate_cluster_view(view)
     if not ok_v:
@@ -600,12 +601,10 @@ async def clusters(
     if not ok_u:
         return f"Error: {unit_or_err}"
 
-    try:
-        depth_val = int(depth)
-        if depth_val < 1:
-            return "Error: Depth must be an integer >= 1."
-    except (ValueError, TypeError):
-        return f"Error: Invalid depth value: '{depth}'. Must be an integer >= 1."
+    ok_d, depth_or_err = validate_cluster_depth(depth)
+    if not ok_d:
+        return f"Error: {depth_or_err}"
+    depth_val = int(depth_or_err)
 
     try:
         filepath_hint = (
@@ -613,7 +612,7 @@ async def clusters(
             if isinstance(cluster, str) and (
                 "/" in cluster
                 or "\\" in cluster
-                or cluster.endswith((".dart", ".py", ".rs", ".go", ".ts", ".js"))
+                or cluster.endswith((".dart", ".py", ".rs", ".go", ".ts", ".js", ".kt", ".kts", ".java", ".cs", ".cpp", ".c"))
             )
             else None
         )

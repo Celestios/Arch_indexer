@@ -6,16 +6,78 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from clustering.analyzer import build_cluster_hierarchy
 from clustering.metrics import compute_quotient_cycles
 from clustering.models import ClusterHierarchyResult, ClusterNode
-from interface.validators import validate_cluster_unit, validate_cluster_view
+from interface.validators import validate_cluster_depth, validate_cluster_unit, validate_cluster_view
 from utils.symbol_id import canonical_display_name, parse_canonical_id
 
 
+def _is_singleton_node(node: ClusterNode) -> bool:
+    return node.is_singleton or len(node.symbol_ids) == 1
+
+
+def _format_macro_cycle(node: ClusterNode, style: str = "tree") -> str:
+    """Formats bounded macro-cycle info across tree, summary, and leaf views."""
+    peers = node.macro_cycle_peers
+    if not peers:
+        if style == "summary":
+            return "—"
+        if style == "leaf":
+            return "None (acyclic)"
+        return ""
+
+    if len(peers) <= 3:
+        peers_csv = ", ".join(peers)
+        if style == "summary":
+            return f"↔️ {peers_csv} ({node.cyclic_ext_dep_count})"
+        if style == "leaf":
+            return f"{peers_csv} ({node.cyclic_ext_dep_count} cyclic targets)"
+        return f" [macro-cycle ↔️ {peers_csv} ({node.cyclic_ext_dep_count})]"
+
+    cycle_id = node.macro_cycle_id if node.macro_cycle_id is not None else "?"
+    cycle_size = node.macro_cycle_size or (len(peers) + 1)
+    summary_str = f"cycle #{cycle_id} ({cycle_size} clusters, {node.cyclic_ext_dep_count} cyclic)"
+    if style == "summary":
+        return summary_str
+    if style == "leaf":
+        return summary_str
+    return f" [macro-cycle {summary_str}]"
+
+
+def _render_macro_cycles(target_node: ClusterNode) -> List[str]:
+    """Renders a compact summary of non-trivial quotient SCCs among direct children."""
+    if not target_node.macro_cycles:
+        return []
+    lines = ["### Macro Cycles"]
+    for cyc in target_node.macro_cycles[:10]:
+        members = cyc["members"]
+        preview = ", ".join(members[:5])
+        if cyc["size"] > 5:
+            preview += f" (+{cyc['size'] - 5} more)"
+        lines.append(
+            f" * **Cycle #{cyc['cycle_id']}** ({cyc['size']} clusters: "
+            f"{cyc['composite_count']} composite, {cyc['singleton_count']} singleton): {preview}"
+        )
+    if len(target_node.macro_cycles) > 10:
+        lines.append(f" * ... and {len(target_node.macro_cycles) - 10} more cycles")
+    return lines
+
+
 def _collect_frontier(node: ClusterNode, max_depth: int, current_depth: int = 0) -> List[ClusterNode]:
-    """Collects visible frontier clusters at current depth or leaves."""
+    """Collects visible frontier clusters at current depth or leaves, mirroring _render_tree."""
     if current_depth >= max_depth or not node.children:
         return [node] if node.cluster_id != "root" else node.children
+
+    if current_depth == 0 and node.cluster_id == "root":
+        composite, hubs, _ = _partition_root_nodes(node)
+        children = composite + hubs[:15]
+    elif current_depth >= 1:
+        children = [c for c in node.children if not _is_singleton_node(c)]
+        if not children:
+            return [node]
+    else:
+        children = node.children
+
     res: List[ClusterNode] = []
-    for c in node.children:
+    for c in children:
         res.extend(_collect_frontier(c, max_depth, current_depth + 1))
     return res
 
@@ -24,25 +86,16 @@ def _format_node_line(node: ClusterNode, unit: str, indent: str = "") -> str:
     """Formats a single cluster tree node line matching specification."""
     s_cnt = len(node.symbol_ids)
     f_cnt = len(node.filepaths)
+    macro_str = _format_macro_cycle(node, style="tree")
 
     if node.is_singleton:
         fp_str = f" | {node.filepaths[0]}" if node.filepaths else ""
-        macro_str = (
-            f" [macro-cycle ↔️ {', '.join(node.macro_cycle_peers)} ({node.cyclic_ext_dep_count})]"
-            if node.macro_cycle_peers
-            else ""
-        )
         return (
             f"{indent}[{node.cluster_id}] {node.name} ({s_cnt}s | {f_cnt}f{fp_str}) "
             f"[in: {node.ext_caller_count}, out: {node.ext_dep_count} | I: {node.instability:.2f}]{macro_str}"
         )
 
     cycle_str = " [local-cycle]" if node.is_cycle else ""
-    macro_str = (
-        f" [macro-cycle ↔️ {', '.join(node.macro_cycle_peers)} ({node.cyclic_ext_dep_count})]"
-        if node.macro_cycle_peers
-        else ""
-    )
     closure_str = f" | closure: {node.closure_ext_count}" if node.closure_ext_count > 0 else ""
     return (
         f"{indent}[{node.cluster_id}] {node.name} "
@@ -101,6 +154,7 @@ def _render_summary_table(
     shared_hubs_count: int = 0,
     residuals_count: int = 0,
     macro_cycles_count: int = 0,
+    total_candidates: Optional[int] = None,
 ) -> List[str]:
     lines: List[str] = [
         "### Macro Subsystems Overview",
@@ -116,11 +170,7 @@ def _render_summary_table(
         dom = node.dominant_dir or (node.filepaths[0] if node.filepaths else "-")
         c_pct = f"{round(node.containment_pct)}%" if not node.is_singleton else "-"
         ext_col = f"{node.ext_dep_count:,} ({node.closure_ext_count:,})"
-        macro_col = (
-            f"↔️ {', '.join(node.macro_cycle_peers)} ({node.cyclic_ext_dep_count})"
-            if node.macro_cycle_peers
-            else "—"
-        )
+        macro_col = _format_macro_cycle(node, style="summary")
         lines.append(
             f"| `{node.cluster_id}` {node.name} | {f_cnt:,} | {s_cnt:,} | {c_pct} | {ext_col} | {node.ext_caller_count:,} | {node.instability:.2f} | {macro_col} | `{dom}` |"
         )
@@ -128,8 +178,11 @@ def _render_summary_table(
     lines.append("")
     cov_pct = round((symbols_covered / max(1, total_symbols)) * 100.0, 1)
     macro_str = f"macro cycles: {macro_cycles_count} (DAG)" if macro_cycles_count == 0 else f"macro cycles: {macro_cycles_count}"
+    count_label = f"{len(nodes)} macro clusters"
+    if total_candidates is not None and total_candidates > len(nodes):
+        count_label += f" (+{total_candidates - len(nodes)} omitted)"
     telemetry = [
-        f"**Coverage**: {len(nodes)} macro clusters covering {cov_pct}% of clustered symbols ({symbols_covered:,}/{total_symbols:,})",
+        f"**Coverage**: {count_label} covering {cov_pct}% of clustered symbols ({symbols_covered:,}/{total_symbols:,})",
         macro_str,
     ]
     if shared_hubs_count > 0:
@@ -152,23 +205,46 @@ def _render_tree(
     lines: List[str] = []
     if current_depth > 0:
         lines.append(_format_node_line(node, unit, indent))
-        for note in node.drift_notes:
+        for note in node.drift_notes[:3]:
             lines.append(f"{indent}  ! {note}")
+        if len(node.drift_notes) > 3:
+            lines.append(f"{indent}  ! ... and {len(node.drift_notes) - 3} more drift notes")
 
     if current_depth < max_depth and node.children:
         next_indent = indent + "    " if current_depth > 0 else " "
-        children_to_render = node.children
-        residual_count = 0
         if current_depth == 0 and filter_residuals:
             composite, hubs, residuals = _partition_root_nodes(node)
-            children_to_render = composite + hubs
-            residual_count = len(residuals)
-
-        for c in children_to_render:
-            lines.extend(_render_tree(c, unit, max_depth, current_depth + 1, next_indent))
-
-        if residual_count > 0:
-            lines.append(f"{next_indent}[residuals] {residual_count} peripheral symbols (low coupling) - pass cluster=\"residuals\" to inspect")
+            for c in composite[:50]:
+                lines.extend(_render_tree(c, unit, max_depth, current_depth + 1, next_indent))
+            if len(composite) > 50:
+                lines.append(f"{next_indent}[...] +{len(composite) - 50} more composite clusters")
+            for h in hubs[:15]:
+                lines.extend(_render_tree(h, unit, max_depth, current_depth + 1, next_indent))
+            if len(hubs) > 15:
+                lines.append(f"{next_indent}[hubs] +{len(hubs) - 15} more shared hubs - pass cluster=\"hubs\" to inspect")
+            if residuals:
+                lines.append(f"{next_indent}[residuals] {len(residuals)} peripheral symbols (low coupling) - pass cluster=\"residuals\" to inspect")
+        elif current_depth == 0:
+            composites = [c for c in node.children if not _is_singleton_node(c)]
+            singletons = sorted(
+                (c for c in node.children if _is_singleton_node(c)),
+                key=lambda c: (-(c.ext_caller_count + c.ext_dep_count), c.name),
+            )
+            for c in composites:
+                lines.extend(_render_tree(c, unit, max_depth, current_depth + 1, next_indent))
+            for s in singletons[:25]:
+                lines.extend(_render_tree(s, unit, max_depth, current_depth + 1, next_indent))
+            if len(singletons) > 25:
+                lines.append(f"{next_indent}[{node.cluster_id}.singletons] +{len(singletons) - 25} more leaf symbols")
+        else:
+            composites = [c for c in node.children if not _is_singleton_node(c)]
+            singletons = [c for c in node.children if _is_singleton_node(c)]
+            for c in composites:
+                lines.extend(_render_tree(c, unit, max_depth, current_depth + 1, next_indent))
+            if singletons:
+                lines.append(
+                    f"{next_indent}[{node.cluster_id}.singletons] {len(singletons)} leaf symbols - pass cluster=\"{node.cluster_id}\" to inspect"
+                )
 
     return lines
 
@@ -184,11 +260,11 @@ def _render_mermaid(
         lines.append("```")
         return lines
 
-    note_line = None
+    note_lines: List[str] = []
     if len(frontier_nodes) > 35:
         frontier_nodes.sort(key=lambda n: n.ext_dep_count + n.ext_caller_count, reverse=True)
         frontier_nodes = frontier_nodes[:35]
-        note_line = "> *Note: Frontier diagram capped to top 35 clusters by connectivity. Use `depth=1` or pass `--cluster <ID>` to zoom.*"
+        note_lines.append("> *Note: Frontier diagram capped to top 35 clusters by connectivity. Use `depth=1` or pass `--cluster <ID>` to zoom.*")
 
     leaf_to_frontier: Dict[str, str] = {}
     node_by_frontier_id: Dict[str, ClusterNode] = {}
@@ -216,7 +292,17 @@ def _render_mermaid(
     rendered_nodes: Set[str] = set()
     edge_lines: List[str] = []
 
-    for (src_cid, tgt_cid), tgts in sorted(frontier_edges.items()):
+    sorted_edges = sorted(
+        frontier_edges.items(),
+        key=lambda kv: (-len(kv[1]), kv[0] not in cyclic_edges, kv[0][0], kv[0][1]),
+    )
+    if len(sorted_edges) > 60:
+        note_lines.append(
+            f"> *Note: Frontier diagram capped to top 60 edges by weight ({len(sorted_edges) - 60} lower-weight edges omitted).*"
+        )
+        sorted_edges = sorted_edges[:60]
+
+    for (src_cid, tgt_cid), tgts in sorted_edges:
         src_node = node_by_frontier_id[src_cid]
         tgt_node = node_by_frontier_id[tgt_cid]
 
@@ -248,8 +334,7 @@ def _render_mermaid(
 
     lines.extend(edge_lines)
     lines.append("```")
-    if note_line:
-        lines.append(note_line)
+    lines.extend(note_lines)
     return lines
 
 
@@ -296,11 +381,7 @@ def _render_leaf_inspection(
     result: ClusterHierarchyResult,
     repository,
 ) -> List[str]:
-    peers_str = (
-        f"{', '.join(node.macro_cycle_peers)} ({node.cyclic_ext_dep_count} cyclic targets)"
-        if node.macro_cycle_peers
-        else "None (acyclic)"
-    )
+    peers_str = _format_macro_cycle(node, style="leaf")
     lines: List[str] = [
         f"### Cluster Details: `[{node.cluster_id}] {node.name}`",
         f"- **Level**: {node.level} | **Cycle**: {node.is_cycle} | **Containment**: {node.containment_pct}% | **Instability (I)**: {node.instability:.2f}",
@@ -325,12 +406,15 @@ def _render_leaf_inspection(
         line_info = f" (L{sym_info['start_line']})" if sym_info and sym_info.get("start_line") is not None else ""
         symbols_by_file[fp or "unknown"].append(f"`{disp}`{line_info}")
 
-    for fp, sym_list in sorted(symbols_by_file.items()):
+    sorted_files = sorted(symbols_by_file.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    for fp, sym_list in sorted_files[:25]:
         lines.append(f"- **`{fp}`** ({len(sym_list)} symbols):")
         for s_desc in sym_list[:25]:
             lines.append(f"  - {s_desc}")
         if len(sym_list) > 25:
             lines.append(f"  - ... and {len(sym_list) - 25} more symbols")
+    if len(sorted_files) > 25:
+        lines.append(f"- ... and {len(sorted_files) - 25} more files")
 
     lines.append("")
     lines.append("#### External Boundary Dependencies (Grouped by Owning Cluster)")
@@ -343,7 +427,8 @@ def _render_leaf_inspection(
             cyclic_peers.update(curr.macro_cycle_peers)
             curr = result.index_by_id.get(curr.parent_id) if curr.parent_id else None
 
-        for c_id, targets in sorted(node.ext_deps_by_cluster.items()):
+        sorted_deps = sorted(node.ext_deps_by_cluster.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        for c_id, targets in sorted_deps[:25]:
             c_node = result.index_by_id.get(c_id)
             c_name = f" {c_node.name}" if c_node else ""
             inst_str = f" (I={c_node.instability:.2f})" if c_node else ""
@@ -362,6 +447,8 @@ def _render_leaf_inspection(
                 lines.append(f"  -> `{disp_t}`")
             if len(targets) > 15:
                 lines.append(f"  -> ... and {len(targets) - 15} more targets")
+        if len(sorted_deps) > 25:
+            lines.append(f"- ... and {len(sorted_deps) - 25} more external clusters")
 
     lines.append("")
     return lines
@@ -373,7 +460,7 @@ def handle_clusters(
     cluster: Optional[str] = None,
     depth: int = 2,
     unit: str = "symbol",
-    view: str = "both",
+    view: str = "auto",
     scope: Optional[Union[str, List[str]]] = None,
     language: Optional[str] = None,
     include_tests: bool = False,
@@ -390,7 +477,10 @@ def handle_clusters(
         return f"Error: {unit_or_err}"
     unit_mode = unit_or_err
 
-    depth_val = max(1, int(depth))
+    ok_d, depth_or_err = validate_cluster_depth(depth)
+    if not ok_d:
+        return f"Error: {depth_or_err}"
+    depth_val = int(depth_or_err)
 
     root_path = Path(project_root).resolve()
     result = build_cluster_hierarchy(
@@ -403,6 +493,34 @@ def handle_clusters(
     )
 
     composite_roots, hub_roots, residual_roots = _partition_root_nodes(result.root)
+
+    if cluster and cluster.strip().lower() == "hubs":
+        lines = [
+            f"## Shared Hubs ({len(hub_roots)} singletons)",
+            "- **Focus**: `hubs` (singleton symbols coupling to >= 2 sibling root clusters)",
+            "",
+        ]
+        if not hub_roots:
+            lines.append("*No shared hub singletons at root.*")
+        else:
+            by_file = defaultdict(list)
+            for h in hub_roots:
+                fp = h.filepaths[0] if h.filepaths else "unknown"
+                by_file[fp].append(h)
+            sorted_files = sorted(by_file.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            for fp, items in sorted_files[:30]:
+                lines.append(f"### `{fp}` ({len(items)} symbols)")
+                for item in items[:30]:
+                    lines.append(
+                        f"- `[{item.cluster_id}]` {item.name} [in: {item.ext_caller_count}, out: {item.ext_dep_count}]{_format_macro_cycle(item, 'tree')}"
+                    )
+                if len(items) > 30:
+                    lines.append(f"- ... and {len(items) - 30} more symbols")
+                lines.append("")
+            if len(sorted_files) > 30:
+                rem_syms = sum(len(items) for _, items in sorted_files[30:])
+                lines.append(f"... and {len(sorted_files) - 30} more files ({rem_syms} symbols)")
+        return "\n".join(lines).rstrip()
 
     if cluster and cluster.strip().lower() == "residuals":
         lines = [
@@ -417,13 +535,17 @@ def handle_clusters(
             for r in residual_roots:
                 fp = r.filepaths[0] if r.filepaths else "unknown"
                 by_file[fp].append(r)
-            for fp, items in sorted(by_file.items()):
+            sorted_files = sorted(by_file.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            for fp, items in sorted_files[:30]:
                 lines.append(f"### `{fp}` ({len(items)} symbols)")
                 for item in items[:30]:
                     lines.append(f"- `[{item.cluster_id}]` {item.name} [in: {item.ext_caller_count}, out: {item.ext_dep_count}]")
                 if len(items) > 30:
                     lines.append(f"- ... and {len(items) - 30} more symbols")
                 lines.append("")
+            if len(sorted_files) > 30:
+                rem_syms = sum(len(items) for _, items in sorted_files[30:])
+                lines.append(f"... and {len(sorted_files) - 30} more files ({rem_syms} symbols)")
         return "\n".join(lines).rstrip()
 
     if cluster and cluster.strip().lower() == "unreferenced":
@@ -439,7 +561,8 @@ def handle_clusters(
             by_file = defaultdict(list)
             for u in unref:
                 by_file[u.get("filepath") or "unknown"].append(u)
-            for fp, items in sorted(by_file.items()):
+            sorted_files = sorted(by_file.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            for fp, items in sorted_files[:30]:
                 lines.append(f"### `{fp}` ({len(items)} symbols)")
                 for item in items[:30]:
                     disp = canonical_display_name(item.get("symbol", ""), item.get("name"))
@@ -447,6 +570,9 @@ def handle_clusters(
                 if len(items) > 30:
                     lines.append(f"- ... and {len(items) - 30} more symbols")
                 lines.append("")
+            if len(sorted_files) > 30:
+                rem_syms = sum(len(items) for _, items in sorted_files[30:])
+                lines.append(f"... and {len(sorted_files) - 30} more files ({rem_syms} symbols)")
         return "\n".join(lines).rstrip()
 
     target_node: Optional[ClusterNode] = None
@@ -501,18 +627,25 @@ def handle_clusters(
         f"## Emergent Dependency Clusters ({result.total_files} files, {result.total_symbols:,} symbols, {result.total_edges:,} edges)",
         f"- **Focus**: `{hdr_focus}` (depth={depth_val}, unit=`{unit_mode}`)",
         f"- **Macro Cycles**: {macro_cycles_hdr}",
+        f"- **Shared Hubs**: {len(hub_roots)} (pass `cluster=\"hubs\"` to inspect)",
         f"- **Unreferenced Symbols**: {len(result.unreferenced_symbols)} (pass `cluster=\"unreferenced\"` to inspect)",
         f"- **Residual Singletons**: {len(residual_roots)} (pass `cluster=\"residuals\"` to inspect)",
         "",
     ]
+
+    effective_view = (
+        ("summary" if target_node.cluster_id == "root" else "both")
+        if view_mode == "auto"
+        else view_mode
+    )
 
     is_leaf = not target_node.children or target_node.is_singleton
 
     if is_leaf and target_node.cluster_id != "root":
         md.extend(_render_leaf_inspection(target_node, result, repository))
     else:
-        if view_mode == "summary":
-            summary_targets = composite_roots + hub_roots if target_node.cluster_id == "root" else target_node.children
+        if effective_view == "summary":
+            summary_targets = composite_roots if target_node.cluster_id == "root" else target_node.children
             md.extend(
                 _render_summary_table(
                     nodes=summary_targets[:15],
@@ -521,11 +654,17 @@ def handle_clusters(
                     shared_hubs_count=len(hub_roots) if target_node.cluster_id == "root" else 0,
                     residuals_count=len(residual_roots) if target_node.cluster_id == "root" else 0,
                     macro_cycles_count=target_node.internal_macro_cycles,
+                    total_candidates=len(summary_targets),
                 )
             )
             md.append("")
+            if target_node.internal_macro_cycles > 0:
+                mc_lines = _render_macro_cycles(target_node)
+                if mc_lines:
+                    md.extend(mc_lines)
+                    md.append("")
         else:
-            if view_mode in ("tree", "both"):
+            if effective_view in ("tree", "both"):
                 md.append("### Cluster Tree")
                 md.append("```text")
                 tree_root_lbl = f"{target_node.cluster_id} ({len(target_node.filepaths)} files, {len(target_node.symbol_ids):,} symbols)"
@@ -541,8 +680,13 @@ def handle_clusters(
                 )
                 md.append("```")
                 md.append("")
+                if target_node.internal_macro_cycles > 0:
+                    mc_lines = _render_macro_cycles(target_node)
+                    if mc_lines:
+                        md.extend(mc_lines)
+                        md.append("")
 
-            if view_mode in ("mermaid", "both"):
+            if effective_view in ("mermaid", "both"):
                 frontier = _collect_frontier(target_node, max_depth=depth_val)
                 md.extend(_render_mermaid(frontier, unit=unit_mode, result=result))
                 md.append("")

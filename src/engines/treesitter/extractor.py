@@ -284,7 +284,7 @@ def _extract_ast(
                 return
 
         kind = node_kinds.get(actual_node.type)
-        if not kind:
+        if not kind and language != "kotlin":
             if "class" in actual_node.type:
                 kind = "Class"
             elif "interface" in actual_node.type:
@@ -297,6 +297,12 @@ def _extract_ast(
                 kind = "Trait"
             elif "function" in actual_node.type or "method" in actual_node.type:
                 kind = "Function"
+
+        if language == "kotlin" and actual_node.type == "class_declaration":
+            if any(ch.type == "interface" for ch in actual_node.children):
+                kind = "Interface"
+            elif any(ch.type == "enum_class_body" for ch in actual_node.children):
+                kind = "Enum"
 
         if kind:
             dart_sub_kind = None
@@ -341,11 +347,21 @@ def _extract_ast(
 
                 if name_node:
                     item_name = code_bytes[name_node.start_byte:name_node.end_byte].decode("utf-8", errors="replace")
+                elif language == "kotlin":
+                    if actual_node.type == "companion_object":
+                        item_name = "Companion"
+                    elif actual_node.type == "secondary_constructor":
+                        item_name = "constructor"
 
             body_node = body_override if body_override is not None else actual_node.child_by_field_name("body")
             if body_node is None and actual_node.type in ("extension_declaration", "mixin_declaration"):
                 for ch in actual_node.children:
                     if ch.type in ("extension_body", "class_body"):
+                        body_node = ch
+                        break
+            if body_node is None and language == "kotlin":
+                for ch in actual_node.children:
+                    if ch.type in ("class_body", "enum_class_body", "function_body"):
                         body_node = ch
                         break
 

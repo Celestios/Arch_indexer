@@ -1,6 +1,6 @@
 """Hierarchical bottom-up dendrogram aggregation with dominance gate and LCA placement."""
 from collections import defaultdict
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from clustering.models import ClusterNode
 
@@ -37,6 +37,7 @@ def run_hierarchical_aggregation(
     undirected_aff: Dict[Tuple[int, int], float],
     dampened_out_weights: Dict[Tuple[int, int], float],
     max_passes: int = 8,
+    parent_map: Optional[Dict[str, str]] = None,
 ) -> ClusterNode:
     """
     Executes Passes L = 1..max_passes in O(E) sparse edge iterations per pass on the
@@ -149,6 +150,15 @@ def run_hierarchical_aggregation(
                 for u in list(members):
                     if len(members) < 2:
                         break
+
+                    if parent_map and len(current_super_nodes[u].symbol_ids) == 1:
+                        u_sym = current_super_nodes[u].symbol_ids[0]
+                        p_sym = parent_map.get(u_sym)
+                        if p_sym:
+                            p_id = sym_to_id.get(p_sym)
+                            p_sn = sym_id_to_supernode.get(p_id) if p_id is not None else None
+                            if p_sn is not None and p_sn != u and community[p_sn] == c_id:
+                                continue
 
                     w_internal = sum(node_adj[u].get(v, 0.0) for v in members if v != u)
 

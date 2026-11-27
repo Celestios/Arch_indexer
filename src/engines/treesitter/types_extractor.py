@@ -81,11 +81,33 @@ def _extract_typescript(node: tree_sitter.Node, code_bytes: bytes, result: Dict[
         result["return_type"] = ret_str
 
 
+def _extract_kotlin(node: tree_sitter.Node, code_bytes: bytes, result: Dict[str, Any]):
+    seen_params = False
+    for child in node.children:
+        if child.type == "function_value_parameters":
+            seen_params = True
+            for param in child.children:
+                if param.type != "parameter":
+                    continue
+                name = ""
+                typ = None
+                for pchild in param.children:
+                    if pchild.type == "identifier" and not name:
+                        name = code_bytes[pchild.start_byte:pchild.end_byte].decode("utf-8", errors="replace")
+                    elif pchild.type in ("user_type", "nullable_type", "function_type", "parenthesized_type"):
+                        typ = code_bytes[pchild.start_byte:pchild.end_byte].decode("utf-8", errors="replace")
+                result["parameters"].append({"name": name, "type": typ, "default": None})
+        elif seen_params and child.type in ("user_type", "nullable_type", "function_type", "parenthesized_type"):
+            result["return_type"] = code_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="replace").strip()
+            break
+
+
 _EXTRACTORS = {
     "python": _extract_python,
     "rust": _extract_rust,
     "typescript": _extract_typescript,
     "javascript": _extract_typescript,
+    "kotlin": _extract_kotlin,
 }
 
 

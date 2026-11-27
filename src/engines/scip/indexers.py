@@ -1,7 +1,10 @@
 import logging
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 from typing import Optional
 
@@ -224,10 +227,154 @@ def index_generic(project_dir: Path, language: str) -> Optional[Path]:
         return None
 
 
+def _find_scip_java_jar() -> Optional[Path]:
+    """Locate the cached scip-java_2.13-*.jar in Coursier's cache."""
+    candidates = []
+    if env_cache := os.environ.get("COURSIER_CACHE"):
+        candidates.append(Path(env_cache))
+    if IS_WINDOWS:
+        local_app = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        candidates.append(local_app / "Coursier" / "Cache" / "v1")
+    else:
+        candidates.append(Path.home() / ".cache" / "coursier" / "v1")
+        candidates.append(Path.home() / "Library" / "Caches" / "Coursier" / "v1")
+
+    for cache_dir in candidates:
+        if cache_dir.is_dir():
+            jars = sorted(cache_dir.rglob("scip-java_2.13-*.jar"), reverse=True)
+            if jars:
+                return jars[0]
+    return None
+
+
+def _find_gradle_root(project_dir: Path) -> Optional[Path]:
+    """Locate the root directory of a Gradle workspace."""
+    markers = ("settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle", "gradlew.bat", "gradlew")
+    if any((project_dir / m).exists() for m in markers):
+        return project_dir
+    return None
+
+
+def index_kotlin(project_dir: Path) -> Optional[Path]:
+    """Index Kotlin/Gradle workspaces (including Android AGP & Kotlin 2.x) via scip-java + semanticdb-kotlinc."""
+    scip_java_bin = shutil.which("scip-java")
+    if not scip_java_bin:
+        logger.error("scip-java CLI is not on the system PATH.")
+        return None
+
+    gradle_root = _find_gradle_root(project_dir)
+    scip_jar = _find_scip_java_jar()
+    if not gradle_root or not scip_jar:
+        return index_generic(project_dir, "kotlin")
+
+    gradle_cmd: Optional[str] = None
+    if IS_WINDOWS and (gradle_root / "gradlew.bat").exists():
+        gradle_cmd = str(gradle_root / "gradlew.bat")
+    elif not IS_WINDOWS and (gradle_root / "gradlew").exists():
+        gradle_cmd = str(gradle_root / "gradlew")
+    else:
+        gradle_cmd = shutil.which("gradle")
+
+    if not gradle_cmd:
+        return index_generic(project_dir, "kotlin")
+
+    def _fwd(p: Path) -> str:
+        return str(p).replace("\\", "/")
+
+    targetroot = gradle_root / "build" / "semanticdb-targetroot"
+    targetroot.mkdir(parents=True, exist_ok=True)
+    logger.info("[SCIP] Indexing Kotlin Gradle workspace under %s...", gradle_root)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="scip-kotlin-") as tmp:
+            tmp_path = Path(tmp)
+            with zipfile.ZipFile(scip_jar) as z:
+                for jar_name in ("gradle-plugin.jar", "semanticdb-plugin.jar", "semanticdb-agent.jar"):
+                    (tmp_path / jar_name).write_bytes(z.read(jar_name))
+
+            init_script = tmp_path / "init-script.gradle"
+            init_script.write_text(
+                f'''initscript {{
+    dependencies {{
+        classpath(files("{_fwd(tmp_path / "gradle-plugin.jar")}"))
+    }}
+}}
+
+import com.sourcegraph.gradle.semanticdb.SemanticdbGradlePlugin
+
+gradle.settingsEvaluated {{ settings ->
+    settings.dependencyResolutionManagement {{
+        repositoriesMode.set(org.gradle.api.initialization.resolve.RepositoriesMode.PREFER_PROJECT)
+    }}
+}}
+
+allprojects {{
+    repositories {{
+        google()
+        mavenCentral()
+    }}
+    project.ext["semanticdbTarget"] = "{_fwd(targetroot)}"
+    project.ext["javacPluginJar"] = "{_fwd(tmp_path / "semanticdb-plugin.jar")}"
+    project.ext["dependenciesOut"] = "{_fwd(tmp_path / "dependencies.txt")}"
+    project.ext["javacAgentPath"] = "{_fwd(tmp_path / "semanticdb-agent.jar")}"
+    apply plugin: SemanticdbGradlePlugin
+    afterEvaluate {{ p ->
+        def scipTask = p.tasks.findByName("scipCompileAll")
+        if (scipTask != null) {{
+            def kotlincPlugin = p.configurations.detachedConfiguration(
+                p.dependencies.create("com.sourcegraph:semanticdb-kotlinc:0.6.0")
+            )
+            p.tasks.matching {{ it.name == "compileDebugKotlin" || it.name == "compileDebugJavaWithJavac" }}.all {{ t ->
+                scipTask.dependsOn(t)
+                if (t.name == "compileDebugKotlin") {{
+                    t.pluginClasspath.from(kotlincPlugin)
+                    t.compilerOptions.freeCompilerArgs.addAll([
+                        "-P", "plugin:semanticdb-kotlinc:sourceroot={_fwd(gradle_root)}",
+                        "-P", "plugin:semanticdb-kotlinc:targetroot={_fwd(targetroot)}"
+                    ])
+                }}
+            }}
+        }}
+    }}
+}}
+''',
+                encoding="utf-8",
+            )
+
+            gradle_args = [
+                gradle_cmd,
+                "--no-daemon",
+                "--no-configuration-cache",
+                "--init-script",
+                str(init_script),
+                "-Pkotlin.compiler.execution.strategy=in-process",
+                f"-Dsemanticdb.targetroot={targetroot}",
+                "clean",
+                "scipCompileAll",
+            ]
+            rc = run_with_scroll(gradle_args, cwd=str(gradle_root), shell=IS_WINDOWS)
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, gradle_cmd)
+
+            out_scip = gradle_root / "index.scip"
+            rc2 = run_with_scroll(
+                [scip_java_bin, "index-semanticdb", f"--output={out_scip}", str(targetroot)],
+                cwd=str(gradle_root),
+                shell=IS_WINDOWS,
+            )
+            if rc2 != 0:
+                raise subprocess.CalledProcessError(rc2, "scip-java")
+            return _move_index_to_arch(project_dir, "kotlin", gradle_root)
+    except Exception as e:
+        logger.error("Error executing Kotlin SCIP indexer: %s", e)
+        return None
+
+
 _INDEXERS = {
     "dart": index_dart,
     "rust": index_rust,
     "python": index_python,
+    "kotlin": index_kotlin,
 }
 
 

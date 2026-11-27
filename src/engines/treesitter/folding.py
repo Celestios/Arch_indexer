@@ -4,7 +4,7 @@ import tree_sitter
 from engines.registry import LanguageRegistry
 from engines.treesitter.loader import get_parser
 
-BODY_NODE_TYPES = {"block", "compound_statement", "statement_block", "field_declaration_list", "declaration_list"}
+BODY_NODE_TYPES = {"block", "compound_statement", "statement_block", "field_declaration_list", "declaration_list", "function_body"}
 FUNCTION_NODE_TYPES = {
     "function_definition", "function_declaration", "function_item",
     "method_definition", "method_declaration", "arrow_function",

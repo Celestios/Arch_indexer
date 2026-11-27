@@ -15,6 +15,7 @@ dependencies = [
     "tree-sitter-rust>=0.23.0",
     "tree-sitter-typescript>=0.23.0",
     "tree-sitter-dart>=0.1.0",
+    "tree-sitter-kotlin>=1.0.0",
 ]
 
 [project.optional-dependencies]

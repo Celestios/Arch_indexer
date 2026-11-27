@@ -120,6 +120,7 @@ def build_cluster_hierarchy(
         undirected_aff=undirected_aff,
         dampened_out_weights=graph_data["dampened_out_weights"],
         max_passes=8,
+        parent_map=graph_data.get("parent_map"),
     )
 
     index_by_id: Dict[str, ClusterNode] = {}

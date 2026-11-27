@@ -25,6 +25,9 @@ class ClusterNode:
     macro_cycle_peers: Tuple[str, ...] = ()  # Sorted sibling cluster_ids in same quotient SCC
     cyclic_ext_dep_count: int = 0          # Unique external targets landing in macro_cycle_peers
     internal_macro_cycles: int = 0         # Count of non-trivial quotient SCCs among direct children
+    macro_cycle_id: Optional[int] = None   # 1-based SCC index among sibling nodes
+    macro_cycle_size: int = 0              # Total sibling clusters in that SCC (including self)
+    macro_cycles: List[Dict[str, Any]] = field(default_factory=list)  # Summary entries per child SCC
 
 
 @dataclass

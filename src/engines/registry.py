@@ -294,6 +294,25 @@ class LanguageRegistry:
             },
         )
         cls.register(
+            "kotlin",
+            extensions=(".kt", ".kts"),
+            manifest_names=("build.gradle.kts", "settings.gradle.kts"),
+            tool_names=("build.gradle.kts", "settings.gradle.kts", "kotlinc", "gradle"),
+            ts_module="tree_sitter_kotlin",
+            ts_factory="language",
+            scip_binary="scip-java",
+            scip_command=("scip-java", "index"),
+            container_node_types=("Class", "Interface", "Object", "Enum"),
+            ast_node_kinds={
+                "class_declaration": "Class",
+                "object_declaration": "Object",
+                "companion_object": "Object",
+                "function_declaration": "Function",
+                "secondary_constructor": "Constructor",
+                "type_alias": "TypeAlias",
+            },
+        )
+        cls.register(
             "cpp",
             extensions=(".cpp", ".cxx", ".cc", ".hpp", ".hxx"),
             manifest_names=("CMakeLists.txt",),

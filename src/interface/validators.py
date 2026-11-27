@@ -1,5 +1,5 @@
 import json
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 VALID_HISTORY_SECTIONS = (
     "hotspots",
@@ -85,16 +85,29 @@ def validate_sections(
     return True, deduped
 
 
-VALID_CLUSTER_VIEWS = ("tree", "mermaid", "both", "summary")
+VALID_CLUSTER_VIEWS = ("auto", "tree", "mermaid", "both", "summary")
 VALID_CLUSTER_UNITS = ("symbol", "file")
 
 
 def validate_cluster_view(view: Optional[str]) -> Tuple[bool, str]:
-    """Validate cluster view parameter ('tree', 'mermaid', 'both', 'summary'). Returns (is_valid, value_or_error)."""
-    v = (view or "both").strip().lower()
+    """Validate cluster view parameter ('auto', 'tree', 'mermaid', 'both', 'summary'). Returns (is_valid, value_or_error)."""
+    v = (view or "auto").strip().lower()
     if v not in VALID_CLUSTER_VIEWS:
         return False, f"Invalid view: '{view}'. Allowed: {', '.join(VALID_CLUSTER_VIEWS)}."
     return True, v
+
+
+def validate_cluster_depth(depth: Any) -> Tuple[bool, Union[int, str]]:
+    """Validate cluster depth parameter (integer >= 1). Returns (is_valid, int_val_or_error)."""
+    try:
+        if isinstance(depth, bool):
+            raise TypeError("bool is not a valid depth")
+        depth_val = int(depth)
+        if depth_val < 1:
+            return False, "Depth must be an integer >= 1."
+        return True, depth_val
+    except (ValueError, TypeError):
+        return False, f"Invalid depth value: '{depth}'. Must be an integer >= 1."
 
 
 def validate_cluster_unit(unit: Optional[str]) -> Tuple[bool, str]:

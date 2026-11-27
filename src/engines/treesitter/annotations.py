@@ -104,6 +104,31 @@ def _extract_csharp_java(node: tree_sitter.Node, code_bytes: bytes, result: Dict
                     result["is_async"] = True
 
 
+def _extract_kotlin(node: tree_sitter.Node, code_bytes: bytes, result: Dict[str, Any]):
+    for child in node.children:
+        if child.type == "annotation":
+            result["decorators"].append(
+                code_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="replace").strip()
+            )
+        elif child.type == "modifiers":
+            for mod in child.children:
+                text = code_bytes[mod.start_byte:mod.end_byte].decode("utf-8", errors="replace").strip()
+                if mod.type == "annotation":
+                    result["decorators"].append(text)
+                elif "private" in text:
+                    result["visibility"] = "private"
+                elif "protected" in text:
+                    result["visibility"] = "protected"
+                elif "internal" in text:
+                    result["visibility"] = "internal"
+                elif "public" in text:
+                    result["visibility"] = "public"
+                if "abstract" in text:
+                    result["is_abstract"] = True
+                if "suspend" in text:
+                    result["is_async"] = True
+
+
 _EXTRACTORS = {
     "python": _extract_python,
     "rust": _extract_rust,
@@ -112,6 +137,7 @@ _EXTRACTORS = {
     "go": _extract_go,
     "java": _extract_csharp_java,
     "csharp": _extract_csharp_java,
+    "kotlin": _extract_kotlin,
 }
 
 

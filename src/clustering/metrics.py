@@ -21,6 +21,18 @@ def populate_index_and_leaves(
             populate_index_and_leaves(c, index_by_id, symbol_to_leaf)
 
 
+def _natural_cluster_id_key(cluster_id: str) -> Tuple[int, ...]:
+    """Converts dot-delimited cluster IDs (e.g. 'c12.3') into integer tuples for natural sorting."""
+    stripped = cluster_id.lstrip("c")
+    parts: List[int] = []
+    for part in stripped.split("."):
+        try:
+            parts.append(int(part))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
 def compute_quotient_cycles(nodes: List[ClusterNode]) -> Dict[str, Any]:
     """Detects macro quotient cycles (subsystem SCCs) across a list of sibling/frontier nodes."""
     if len(nodes) < 2:
@@ -29,6 +41,9 @@ def compute_quotient_cycles(nodes: List[ClusterNode]) -> Dict[str, Any]:
             "peers_by_cid": {},
             "cyclic_deps_by_cid": {},
             "cyclic_edges": set(),
+            "cycle_id_by_cid": {},
+            "cycle_size_by_cid": {},
+            "cycles": [],
         }
 
     desc_to_idx: Dict[str, int] = {}
@@ -53,18 +68,44 @@ def compute_quotient_cycles(nodes: List[ClusterNode]) -> Dict[str, Any]:
     adj: Dict[int, List[int]] = {i: sorted(js) for i, js in adj_sets.items()}
     sccs = iterative_tarjan_scc(list(range(len(nodes))), adj)
 
-    cycle_count = 0
+    non_trivial_sccs = [scc for scc in sccs if len(scc) >= 2]
+    scc_records: List[Tuple[Tuple[str, ...], List[int]]] = []
+    for scc in non_trivial_sccs:
+        members = tuple(sorted((nodes[i].cluster_id for i in scc), key=_natural_cluster_id_key))
+        scc_records.append((members, scc))
+
+    scc_records.sort(key=lambda item: (-len(item[0]), _natural_cluster_id_key(item[0][0])))
+
+    cycle_count = len(scc_records)
     peers_by_cid: Dict[str, Tuple[str, ...]] = {}
     cyclic_deps_by_cid: Dict[str, int] = {}
     cyclic_edges: Set[Tuple[str, str]] = set()
+    cycle_id_by_cid: Dict[str, int] = {}
+    cycle_size_by_cid: Dict[str, int] = {}
+    cycles: List[Dict[str, Any]] = []
 
-    for scc in sccs:
-        if len(scc) < 2:
-            continue
-        cycle_count += 1
+    for cycle_id, (members, scc) in enumerate(scc_records, start=1):
+        composite_count = sum(
+            1 for i in scc if not nodes[i].is_singleton and len(nodes[i].symbol_ids) > 1
+        )
+        singleton_count = len(scc) - composite_count
+        cycles.append({
+            "cycle_id": cycle_id,
+            "size": len(members),
+            "composite_count": composite_count,
+            "singleton_count": singleton_count,
+            "members": members,
+        })
         for i in scc:
             src_cid = nodes[i].cluster_id
-            peers_by_cid[src_cid] = tuple(sorted(nodes[j].cluster_id for j in scc if j != i))
+            cycle_id_by_cid[src_cid] = cycle_id
+            cycle_size_by_cid[src_cid] = len(members)
+            peers_by_cid[src_cid] = tuple(
+                sorted(
+                    (nodes[j].cluster_id for j in scc if j != i),
+                    key=_natural_cluster_id_key,
+                )
+            )
             cyclic_targets: Set[str] = set()
             for j in scc:
                 if j != i and (i, j) in edge_targets:
@@ -77,6 +118,9 @@ def compute_quotient_cycles(nodes: List[ClusterNode]) -> Dict[str, Any]:
         "peers_by_cid": peers_by_cid,
         "cyclic_deps_by_cid": cyclic_deps_by_cid,
         "cyclic_edges": cyclic_edges,
+        "cycle_id_by_cid": cycle_id_by_cid,
+        "cycle_size_by_cid": cycle_size_by_cid,
+        "cycles": cycles,
     }
 
 
@@ -106,11 +150,15 @@ def compute_metrics(
     if node.children:
         q_res = compute_quotient_cycles(node.children)
         node.internal_macro_cycles = q_res["cycle_count"]
+        node.macro_cycles = q_res["cycles"]
         for c in node.children:
             c.macro_cycle_peers = q_res["peers_by_cid"].get(c.cluster_id, ())
             c.cyclic_ext_dep_count = q_res["cyclic_deps_by_cid"].get(c.cluster_id, 0)
+            c.macro_cycle_id = q_res["cycle_id_by_cid"].get(c.cluster_id)
+            c.macro_cycle_size = q_res["cycle_size_by_cid"].get(c.cluster_id, 0)
     else:
         node.internal_macro_cycles = 0
+        node.macro_cycles = []
 
     by_file = unit == "file"
     owned_units: Set[str] = set(node.filepaths) if by_file else set(node.symbol_ids)
